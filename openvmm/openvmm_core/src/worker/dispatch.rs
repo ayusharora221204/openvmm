@@ -96,6 +96,7 @@ use openvmm_defs::config::X2ApicConfig;
 use openvmm_defs::config::X86TopologyConfig;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
+use openvmm_defs::worker::GuestRamCopyMode;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmWorkerParameters;
@@ -1488,10 +1489,17 @@ impl InitializedVm {
             Some(GuestRamSource::CopyFrom {
                 source,
                 destination,
-            }) => (
-                destination.map(|fd| (Mappable::from(fd), FileMappingMode::Shared)),
-                Some(source),
-            ),
+                mode,
+            }) => {
+                let mode = match mode {
+                    GuestRamCopyMode::Eager => membacking::CopyMode::Eager,
+                    GuestRamCopyMode::OnDemand => membacking::CopyMode::OnDemand,
+                };
+                (
+                    destination.map(|fd| (Mappable::from(fd), FileMappingMode::Shared)),
+                    Some((source, mode)),
+                )
+            }
         };
 
         let mut memory_builder = GuestMemoryBuilder::new();
@@ -1534,8 +1542,8 @@ impl InitializedVm {
                     .existing_mappable(mappable)
                     .file_mapping_mode(file_mapping_mode);
             }
-            if let Some(file) = copy_from.take() {
-                backing = backing.copy_from(file);
+            if let Some((file, mode)) = copy_from.take() {
+                backing = backing.copy_from(file, mode);
             }
 
             memory_builder = memory_builder.add_backing(backing);
@@ -4018,6 +4026,11 @@ impl LoadedVm {
                             if shared_memory.is_none() {
                                 anyhow::bail!(
                                     "restart requires a single exportable file-backed memory backing"
+                                );
+                            }
+                            if self.inner.memory_manager.on_demand_population_pending() {
+                                anyhow::bail!(
+                                    "restart is not supported while guest RAM is being populated on demand"
                                 );
                             }
                             if self.running {
