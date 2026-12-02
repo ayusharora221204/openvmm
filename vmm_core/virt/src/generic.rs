@@ -358,6 +358,24 @@ pub struct ProtoPartitionConfig<'a> {
     /// Device-assignment MSI IOVA reservation selected for this partition.
     #[cfg(guest_arch = "aarch64")]
     pub device_assignment_msi_iova_range: Option<MemoryRange>,
+    /// Whether supported backends should return mapped guest-memory faults to
+    /// the VMM for user-mode resolution.
+    pub user_mode_memory_faults: bool,
+    /// When supported backends register guest RAM with the hypervisor.
+    pub ram_registration: RamRegistration,
+}
+
+/// When a backend registers guest RAM with the hypervisor. Backends that
+/// don't distinguish these modes register RAM when it is mapped.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RamRegistration {
+    /// Register each RAM range when it is mapped.
+    Eager,
+    /// Register RAM only in chunks as the guest first accesses them, after
+    /// [`PartitionConfig::fault_resolver`] has prepared each chunk's backing.
+    /// The backing may not be accessible before then. Requires
+    /// [`ProtoPartition::supports_memory_fault_resolution`].
+    OnAccess,
 }
 
 /// Partition creation configuration.

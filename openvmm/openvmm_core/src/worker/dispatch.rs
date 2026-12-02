@@ -103,6 +103,7 @@ use pal_async::DefaultPool;
 use pal_async::local::block_with_io;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use pal_async::timer::PolledTimer;
 use pci_core::PciInterruptPin;
 use pcie::root::GenericPcieRootComplex;
 use pcie::switch::GenericPcieSwitch;
@@ -117,6 +118,7 @@ use std::fs::File;
 use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
 use tpm_resources::TpmVersion;
 use virt::ProtoPartition;
 use virt::VpIndex;
@@ -398,12 +400,12 @@ impl Worker for VmWorker {
     }
 
     fn run(self, worker_rpc: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
-        DefaultPool::run_with(async |driver| {
+        let result = DefaultPool::run_with(async |driver| {
             let driver = driver;
             self.vm.run(&driver, self.rpc, worker_rpc).await
         });
         self.device_thread.join().unwrap();
-        Ok(())
+        result
     }
 }
 
@@ -1233,6 +1235,22 @@ impl InitializedVm {
         let device_assignment_msi_iova_range =
             resolve_device_assignment_msi_iova_range(platform_info.device_assignment_msi_iova);
 
+        // On Windows, guest RAM populated on demand is only accessible once
+        // each chunk is populated, so it must not be registered with the
+        // hypervisor before then.
+        let ram_registration = if cfg!(windows)
+            && matches!(
+                guest_ram,
+                Some(GuestRamSource::CopyFrom {
+                    mode: GuestRamCopyMode::OnDemand,
+                    ..
+                })
+            ) {
+            virt::RamRegistration::OnAccess
+        } else {
+            virt::RamRegistration::Eager
+        };
+
         let proto = hypervisor
             .new_partition(virt::ProtoPartitionConfig {
                 processor_topology: &processor_topology,
@@ -1242,6 +1260,8 @@ impl InitializedVm {
                 nested_virt: cfg.hypervisor.nested_virt,
                 #[cfg(guest_arch = "aarch64")]
                 device_assignment_msi_iova_range,
+                user_mode_memory_faults: true,
+                ram_registration,
             })
             .context("failed to create the prototype partition")?;
 
@@ -3760,12 +3780,13 @@ impl LoadedVm {
         driver: &impl Spawn,
         mut rpc_recv: mesh::Receiver<VmRpc>,
         mut worker_rpc: mesh::Receiver<WorkerRpc<RestartState>>,
-    ) {
+    ) -> anyhow::Result<()> {
         enum Event {
             WorkerRpc(Result<WorkerRpc<RestartState>, mesh::RecvError>),
             VmRpc(Result<VmRpc, mesh::RecvError>),
             Halt(Result<HaltReason, mesh::RecvError>),
             DeviceRemoved,
+            MemoryPopulationFailed(std::io::Error),
         }
 
         // Start a task to handle state unit inspections by filtering the worker
@@ -3789,6 +3810,8 @@ impl LoadedVm {
         let mut worker_rpc = worker_rpc_recv;
         let mut device_removal = DeviceRemovalState::default();
         let mut deferred = VecDeque::new();
+        let mut result = Ok(());
+        let mut vps_stopped = None;
 
         loop {
             let queued = if !device_removal.is_pending() {
@@ -3803,7 +3826,12 @@ impl LoadedVm {
                 let b = worker_rpc.recv().map(Event::WorkerRpc);
                 let c = self.inner.halt_recv.recv().map(Event::Halt);
                 let d = device_removal.wait().map(|()| Event::DeviceRemoved);
-                (a, b, c, d).race().await
+                let e = self
+                    .inner
+                    .memory_manager
+                    .wait_for_on_demand_failure()
+                    .map(Event::MemoryPopulationFailed);
+                (a, b, c, d, e).race().await
             };
 
             let wait_for_removal = match &event {
@@ -3818,6 +3846,23 @@ impl LoadedVm {
 
             match event {
                 Event::DeviceRemoved => {}
+                Event::MemoryPopulationFailed(err) => {
+                    // Stop the VPs before poisoning the guest RAM that was not
+                    // populated: KVM aborts the process when a running VP
+                    // accesses a poisoned page. A VP waiting for such a page
+                    // in user mode can't stop until the page is poisoned, so
+                    // don't wait for the VPs indefinitely; any VP that hasn't
+                    // stopped by then isn't running.
+                    let stop_vps = self.inner.partition_unit.temporarily_stop_vps();
+                    let mut timer = PolledTimer::new(&self.inner.driver_source.simple());
+                    let timeout = timer.sleep(Duration::from_secs(1));
+                    vps_stopped = (stop_vps.map(Some), timeout.map(|_| None))
+                        .race()
+                        .await;
+                    self.inner.memory_manager.abort_on_demand_population();
+                    result = Err(anyhow::Error::new(err).context("failed to populate guest RAM"));
+                    break;
+                }
                 Event::WorkerRpc(Err(_)) => break,
                 Event::WorkerRpc(Ok(message)) => match message {
                     WorkerRpc::Stop => break,
@@ -3848,7 +3893,7 @@ impl LoadedVm {
                                     .serialize(rpc_recv, shared_memory, saved_state)
                                     .await));
 
-                                return;
+                                return Ok(());
                             }
                             Err(err) => {
                                 if stopped {
@@ -4267,9 +4312,12 @@ impl LoadedVm {
         self.pause().await;
         self.teardown_chipset_devices().await;
         self.inner.partition_unit.teardown().await;
+        // Keep the VPs stopped until the partition is torn down.
+        drop(vps_stopped);
         if let Some(vmbus) = self.inner.vmbus_server {
             vmbus.remove().await.shutdown().await;
         }
+        result
     }
 
     async fn teardown_chipset_devices(&mut self) {

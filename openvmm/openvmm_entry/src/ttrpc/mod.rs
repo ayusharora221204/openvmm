@@ -886,9 +886,9 @@ fn open_eager_copy_destination(
 /// Checks that on-demand restore is supported with the hypervisor identified
 /// by `hypervisor_id`.
 fn check_on_demand_restore_support(hypervisor_id: &str) -> anyhow::Result<()> {
+    use vm_resource::ResourceId;
     cfg_select! {
         target_os = "linux" => {
-            use vm_resource::ResourceId;
             let kvm = <hypervisor_resources::KvmHandle as ResourceId<_>>::ID;
             if hypervisor_id != kvm {
                 return Err(anyhow!(Code::FailedPrecondition).context(format!(
@@ -900,12 +900,83 @@ fn check_on_demand_restore_support(hypervisor_id: &str) -> anyhow::Result<()> {
                     .context(format!("on-demand restore is not supported on this host: {err}"))
             })
         }
+        all(windows, guest_arch = "x86_64") => {
+            let whp = <hypervisor_resources::WhpHandle as ResourceId<_>>::ID;
+            if hypervisor_id != whp {
+                return Err(anyhow!(Code::FailedPrecondition).context(format!(
+                    "on-demand restore requires the {whp} hypervisor, not {hypervisor_id}"
+                )));
+            }
+            Ok(())
+        }
         _ => {
             let _ = hypervisor_id;
             Err(anyhow!(Code::FailedPrecondition)
-                .context("on-demand restore is only supported on Linux"))
+                .context("on-demand restore is not supported on this platform"))
         }
     }
+}
+
+/// Checks that `config` can be restored on demand: guest RAM must only be
+/// accessed through OpenVMM's mappings, which wait for it to be populated.
+fn check_on_demand_restore_config(config: &vmservice::VmConfig) -> anyhow::Result<()> {
+    fn accesses_guest_ram_directly(attachment: &vmservice::PcieAttachment) -> bool {
+        use vmservice::pcie_attachment::Kind as Attachment;
+        use vmservice::pcie_device_kind::Kind as Device;
+        use vmservice::virtio_device::Kind as Virtio;
+        match &attachment.kind {
+            Some(Attachment::Device(device)) => match &device.kind {
+                Some(Device::Vfio(_)) => true,
+                Some(Device::Virtio(virtio)) => matches!(virtio.kind, Some(Virtio::VhostUser(_))),
+                _ => false,
+            },
+            Some(Attachment::Switch(switch)) => switch
+                .downstream_ports
+                .iter()
+                .filter_map(|port| port.attached.as_ref())
+                .any(accesses_guest_ram_directly),
+            None => false,
+        }
+    }
+
+    if config.isolation_config.as_ref().is_some_and(|config| {
+        !matches!(
+            config.isolation_type,
+            None | Some(vmservice::isolation_config::IsolationType::None(_))
+        )
+    }) {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("on-demand restore is not supported for isolated VMs"));
+    }
+    // A paravisor's memory is accessed through mappings in another process,
+    // and Windows vPCI devices access guest RAM directly.
+    if matches!(
+        config.boot_config,
+        Some(vmservice::vm_config::BootConfig::Igvm(_))
+    ) {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("on-demand restore is not supported with IGVM boot"));
+    }
+    if config
+        .devices_config
+        .as_ref()
+        .is_some_and(|devices| !devices.windows_device.is_empty())
+    {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("on-demand restore is not supported with Windows PCI devices"));
+    }
+    if config
+        .pcie
+        .iter()
+        .flat_map(|pcie| &pcie.root_complexes)
+        .flat_map(|root_complex| &root_complex.root_ports)
+        .filter_map(|port| port.attached.as_ref())
+        .any(accesses_guest_ram_directly)
+    {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("on-demand restore is not supported with VFIO or vhost-user devices"));
+    }
+    Ok(())
 }
 
 fn parse_restore_memory_population(
@@ -1247,6 +1318,13 @@ impl VmService {
         }
 
         validate_platform_config(&req_config)?;
+
+        if restore
+            .as_ref()
+            .is_some_and(|restore| restore.population == RestoreMemoryPopulation::OnDemand)
+        {
+            check_on_demand_restore_config(&req_config)?;
+        }
 
         // `restore_vm` consumes the memory source before calling here.
         if req_config

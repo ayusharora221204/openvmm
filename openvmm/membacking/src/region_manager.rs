@@ -136,7 +136,7 @@ impl DmaMapper {
     fn map_dma(&self, mapping: SubMapping<'_>) -> anyhow::Result<()> {
         // The IOMMU may access the backing directly, which would bypass
         // on-demand population.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(mappable) = mapping.backing.mappable() {
             crate::on_demand::check_not_populating(mappable)
                 .with_context(|| format!("failed to map {} for DMA", mapping.range))?;

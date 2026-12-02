@@ -44,7 +44,6 @@ const UFFDIO_POISON: u64 = ioc(IOC_READ | IOC_WRITE, 0x08, size_of::<UffdioPoiso
 
 const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
-const UFFD_PAGEFAULT_FLAG_WRITE: u64 = 1 << 0;
 const UFFD_USER_MODE_ONLY: libc::c_int = 1;
 
 /// Bits in the `ioctls` mask returned by `UFFDIO_REGISTER`.
@@ -121,8 +120,6 @@ const _: () = assert!(size_of::<UffdMsg>() == 32);
 pub struct Features(u64);
 
 impl Features {
-    /// No optional features.
-    pub const NONE: Self = Self(0);
     /// Missing-page faults on shared memory (memfd, tmpfs).
     pub const MISSING_SHMEM: Self = Self(1 << 5);
     /// `UFFDIO_POISON` support.
@@ -154,15 +151,6 @@ pub enum FaultScope {
     UserModeOnly,
 }
 
-/// A page fault reported by a [`Userfaultfd`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct PageFault {
-    /// The faulting address, rounded down to the page size.
-    pub address: usize,
-    /// Whether the access was a write.
-    pub write: bool,
-}
-
 /// The result of resolving a fault with a page-installing ioctl.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Resolved {
@@ -184,15 +172,6 @@ pub struct Userfaultfd {
 }
 
 impl Userfaultfd {
-    /// Returns the features supported by the running kernel for `scope`.
-    pub fn supported_features(scope: FaultScope) -> io::Result<Features> {
-        // The API handshake can only be done once per object, so probe with a
-        // throwaway object.
-        let fd = open(scope)?;
-        let api = api(fd.as_fd(), 0)?;
-        Ok(Features(api.features))
-    }
-
     /// Creates a new object for `scope` with the given required features.
     ///
     /// Fails with [`io::ErrorKind::Unsupported`] if the kernel does not support
@@ -338,10 +317,11 @@ impl Userfaultfd {
         unsafe { ioctl(self.fd.as_fd(), UFFDIO_WAKE, &mut range) }
     }
 
-    /// Reads the next pending page fault, or returns `None` if there is none.
+    /// Reads the address of the next pending page fault, or returns `None` if
+    /// there is none.
     ///
     /// Non-fault events are skipped.
-    pub fn read_fault(&self) -> io::Result<Option<PageFault>> {
+    pub fn read_fault(&self) -> io::Result<Option<usize>> {
         loop {
             let mut msg = UffdMsg::default();
             // SAFETY: `msg` is a valid buffer of `size_of::<UffdMsg>()` bytes.
@@ -369,10 +349,7 @@ impl Userfaultfd {
             if msg.event != UFFD_EVENT_PAGEFAULT {
                 continue;
             }
-            return Ok(Some(PageFault {
-                address: msg.pagefault_address as usize,
-                write: msg.pagefault_flags & UFFD_PAGEFAULT_FLAG_WRITE != 0,
-            }));
+            return Ok(Some(msg.pagefault_address as usize));
         }
     }
 
@@ -412,11 +389,6 @@ impl Userfaultfd {
                 return Ok(true);
             }
         }
-    }
-
-    /// Returns the features enabled on this object.
-    pub fn features(&self) -> Features {
-        self.features
     }
 }
 
@@ -573,9 +545,9 @@ mod tests {
             let done = done.clone();
             move || {
                 while uffd.wait(&stop).unwrap() {
-                    while let Some(fault) = uffd.read_fault().unwrap() {
-                        let data = vec![((fault.address - base) / page + 1) as u8; page];
-                        assert_eq!(uffd.copy(fault.address, &data).unwrap(), Resolved::All);
+                    while let Some(address) = uffd.read_fault().unwrap() {
+                        let data = vec![((address - base) / page + 1) as u8; page];
+                        assert_eq!(uffd.copy(address, &data).unwrap(), Resolved::All);
                     }
                     if done.load(Ordering::Acquire) {
                         break;

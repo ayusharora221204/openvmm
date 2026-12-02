@@ -1820,8 +1820,8 @@ async fn test_ttrpc_interface(
 
                 // Restore a clone on demand: the guest runs while its memory
                 // is still being populated from the snapshot. This is only
-                // supported on Linux with KVM and userfaultfd access; other
-                // hosts must reject it up front.
+                // supported on Linux with KVM and userfaultfd access, and on
+                // x64 Windows with WHP; other hosts must reject it up front.
                 let on_demand_config = |backing_file_path: Option<&Path>| {
                     let mut config = restore_config.clone().unwrap();
                     let memory = config.memory_config.as_mut().unwrap();
