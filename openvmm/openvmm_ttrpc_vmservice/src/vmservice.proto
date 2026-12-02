@@ -239,11 +239,10 @@ enum SnapshotMemoryPopulation {
     // Copy the snapshot memory into independent guest RAM before restoring
     // device state. The snapshot is not modified.
     SNAPSHOT_MEMORY_POPULATION_EAGER_COPY = 3;
-    // Populate independent guest RAM from the snapshot memory as the guest
-    // first accesses each page, and in the background; the VM starts without
-    // waiting for the copy. The snapshot is not modified, and must not be
-    // modified until the VM has been populated. Linux with KVM only; requires
-    // userfaultfd access. Must not set backing_file_path.
+    // Like EAGER_COPY, but the VM starts without waiting for the copy: each
+    // page is copied when it is first accessed, and the rest in the
+    // background. Linux with KVM or x64 Windows with WHP only. Must not set
+    // backing_file_path.
     SNAPSHOT_MEMORY_POPULATION_ON_DEMAND = 4;
 }
 

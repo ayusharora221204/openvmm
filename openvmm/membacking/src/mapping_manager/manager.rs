@@ -311,7 +311,7 @@ pub enum MappingRequest {
     AddMapping(FailableRpc<MappingParams, ()>),
     RemoveMappings(Rpc<MemoryRange, ()>),
     /// Returns all mappings that have [`MappingType::Ram`] type.
-    GetDmaTargetMappings(Rpc<(), Vec<MappingParams>>),
+    GetDmaTargetMappings(FailableRpc<(), Vec<MappingParams>>),
     Inspect(inspect::Deferred),
 }
 
@@ -594,6 +594,12 @@ impl MappingManagerTask {
                                 ),
                             ));
                         }
+                        // Every mapper but the first is in another process,
+                        // whose accesses would bypass on-demand population.
+                        if !self.mappers.mappers.is_empty() {
+                            self.check_not_populating()
+                                .map_err(|err| MappingError::new(MemoryRange::EMPTY, err))?;
+                        }
                         self.add_mapper(params.send, params.eager).await
                     })
                     .await
@@ -614,7 +620,7 @@ impl MappingManagerTask {
                         .await
                 }
                 MappingRequest::GetDmaTargetMappings(rpc) => {
-                    rpc.handle_sync(|()| self.get_dma_target_mappings())
+                    rpc.handle_failable_sync(|()| self.get_dma_target_mappings())
                 }
                 MappingRequest::Inspect(deferred) => deferred.inspect(&mut *self),
             }
@@ -882,8 +888,11 @@ impl MappingManagerTask {
         self.mappings.iter().any(|m| m.params.backing.is_private())
     }
 
-    fn get_dma_target_mappings(&self) -> Vec<MappingParams> {
-        self.mappings
+    fn get_dma_target_mappings(&self) -> std::io::Result<Vec<MappingParams>> {
+        // DMA targets access the backing directly.
+        self.check_not_populating()?;
+        Ok(self
+            .mappings
             .iter()
             // Only shared file-backed RAM can be shared with other processes;
             // private RAM (anonymous or copy-on-write) has no fd that would
@@ -892,7 +901,19 @@ impl MappingManagerTask {
                 m.params.mapping_type == MappingType::Ram && m.params.backing.mappable().is_some()
             })
             .map(|m| m.params.clone())
-            .collect()
+            .collect())
+    }
+
+    /// Fails if any mapping's backing is still being populated on demand,
+    /// for users of the backing that would bypass population.
+    fn check_not_populating(&self) -> std::io::Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        for m in &self.mappings {
+            if let Some(mappable) = m.params.backing.mappable() {
+                crate::on_demand::check_not_populating(mappable)?;
+            }
+        }
+        Ok(())
     }
 
     async fn remove_mappings(&mut self, range: MemoryRange) {
@@ -952,17 +973,8 @@ impl ProvideShareableRegions for DmaRegionProvider {
     async fn get_regions(&self) -> Result<Vec<ShareableRegion>, guestmem::ShareableRegionError> {
         let mappings = self
             .req_send
-            .call(MappingRequest::GetDmaTargetMappings, ())
+            .call_failable(MappingRequest::GetDmaTargetMappings, ())
             .await?;
-
-        // External users access the backing directly, which would bypass
-        // on-demand population.
-        #[cfg(target_os = "linux")]
-        for m in &mappings {
-            if let Some(mappable) = m.backing.mappable() {
-                crate::on_demand::check_not_populating(mappable)?;
-            }
-        }
 
         Ok(mappings
             .into_iter()
@@ -1935,7 +1947,7 @@ mod tests {
         assert!(actor.as_mut().poll(&mut cx).is_pending());
         futures::join!(actor, async move {
             let regions = send
-                .call(MappingRequest::GetDmaTargetMappings, ())
+                .call_failable(MappingRequest::GetDmaTargetMappings, ())
                 .await
                 .unwrap();
             assert!(regions.is_empty());

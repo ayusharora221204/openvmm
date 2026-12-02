@@ -67,9 +67,12 @@ pub struct GuestMemoryManager {
     /// lazy-commit gating.
     supports_memory_fault_resolution: bool,
     /// Backings being populated on demand.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[inspect(iter_by_index)]
     on_demand: Vec<crate::on_demand::OnDemandPopulator>,
+    /// Receives the errors that fail on-demand population.
+    #[inspect(skip)]
+    on_demand_failure: mesh::Receiver<io::Error>,
 }
 
 /// A single RAM backing allocation — one memfd or anonymous region.
@@ -199,8 +202,8 @@ pub enum MemoryBuildError {
         #[source]
         error: guestmem::GuestMemoryError,
     },
-    /// On-demand population is only supported on Linux.
-    #[error("on-demand guest RAM population is only supported on Linux")]
+    /// On-demand population is not supported on this platform.
+    #[error("on-demand guest RAM population is not supported on this platform")]
     OnDemandUnsupportedPlatform,
     /// On-demand population is incompatible with an existing memory backing.
     #[error("on-demand guest RAM population is incompatible with an existing memory backing")]
@@ -299,12 +302,14 @@ pub enum CopyMode {
     /// remaining pages in the background. Every access to the backing must go
     /// through mappings created by the memory manager in this process.
     ///
-    /// Linux only. Requires `userfaultfd` with support for shared memory and
+    /// On Linux, requires `userfaultfd` with support for shared memory and
     /// poisoning (Linux 6.6 or later), and access to `/dev/userfaultfd` (or
-    /// the `vm.unprivileged_userfaultfd` sysctl). Use
-    /// [`check_on_demand_support`] to check for support up front. Not
-    /// supported with an existing backing, hugepages, prefetch, or pinned
-    /// mappings.
+    /// the `vm.unprivileged_userfaultfd` sysctl). On Windows, the backing is
+    /// only mapped as it is filled, so the partition must register guest RAM
+    /// only as the memory fault resolver prepares it (see
+    /// [`virt::RamRegistration::OnAccess`]). Use [`check_on_demand_support`]
+    /// to check for support up front. Not supported with an existing backing,
+    /// hugepages, prefetch, or pinned mappings.
     OnDemand,
 }
 
@@ -314,9 +319,10 @@ pub fn check_on_demand_support() -> io::Result<()> {
         target_os = "linux" => crate::on_demand::check_support(
             sparse_mmap::userfaultfd::FaultScope::All,
         ),
+        windows => Ok(()),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "on-demand guest RAM population is only supported on Linux",
+            "on-demand guest RAM population is only supported on Linux and Windows",
         )),
     }
 }
@@ -647,7 +653,7 @@ impl GuestMemoryBuilder {
                 }
             }
             if let Some((_, CopyMode::OnDemand)) = &req.copy_from {
-                if !cfg!(target_os = "linux") {
+                if cfg!(not(any(target_os = "linux", windows))) {
                     return Err(MemoryBuildError::OnDemandUnsupportedPlatform);
                 }
                 if req.existing_mappable.is_some() {
@@ -714,8 +720,9 @@ impl GuestMemoryBuilder {
         // Allocate per-backing memory.
         let num_backings = backing_requests.len();
         let mut backings = Vec::with_capacity(num_backings);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let mut on_demand = Vec::new();
+        let (on_demand_failure_send, on_demand_failure_recv) = mesh::channel();
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
 
@@ -733,7 +740,7 @@ impl GuestMemoryBuilder {
             }
 
             // Shared (file-backed) backing: reuse existing or allocate fresh.
-            let mappable: Mappable = if let Some(existing) = req.existing_mappable {
+            let mappable = if let Some(existing) = req.existing_mappable {
                 existing
             } else {
                 let backing_size: usize = size
@@ -782,7 +789,7 @@ impl GuestMemoryBuilder {
                     match mode {
                         CopyMode::Eager => Some(file),
                         // Start population before anything maps the backing, so
-                        // that every mapping is registered for faults.
+                        // that every mapping is subject to population.
                         CopyMode::OnDemand => cfg_select! {
                             target_os = "linux" => {{
                                 on_demand.push(
@@ -791,8 +798,21 @@ impl GuestMemoryBuilder {
                                         file,
                                         size,
                                         self.on_demand_fault_scope,
+                                        on_demand_failure_send.clone(),
                                     )
                                         .map_err(MemoryBuildError::OnDemandStart)?,
+                                );
+                                None
+                            }}
+                            windows => {{
+                                on_demand.push(
+                                    crate::on_demand::OnDemandPopulator::new(
+                                        &mappable,
+                                        file,
+                                        size,
+                                        on_demand_failure_send.clone(),
+                                    )
+                                    .map_err(MemoryBuildError::OnDemandStart)?,
                                 );
                                 None
                             }}
@@ -821,6 +841,8 @@ impl GuestMemoryBuilder {
                 copy_from,
             });
         }
+        // The receiver ends once every populator is dropped.
+        drop(on_demand_failure_send);
 
         // Spawn a thread to handle memory requests.
         //
@@ -985,8 +1007,9 @@ impl GuestMemoryBuilder {
             vtl0_alias_map_offset,
             pin_mappings: self.pin_mappings,
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             on_demand,
+            on_demand_failure: on_demand_failure_recv,
         };
         Ok(gm)
     }
@@ -1086,8 +1109,32 @@ impl GuestMemoryManager {
     /// manager's mappings.
     pub fn on_demand_population_pending(&self) -> bool {
         cfg_select! {
-            target_os = "linux" => self.on_demand.iter().any(|p| p.is_pending()),
+            any(target_os = "linux", windows) => self.on_demand.iter().any(|p| p.is_pending()),
             _ => false,
+        }
+    }
+
+    /// Waits until on-demand population fails, and returns the error. Never
+    /// completes if population doesn't fail.
+    ///
+    /// Accesses to guest RAM that has not been populated then wait until
+    /// [`Self::abort_on_demand_population`] is called.
+    pub async fn wait_for_on_demand_failure(&mut self) -> io::Error {
+        match self.on_demand_failure.recv().await {
+            Ok(err) => err,
+            Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// Fails accesses to the guest RAM that has not been populated on demand,
+    /// including accesses waiting for it.
+    ///
+    /// The VPs must be stopped first: on Linux, unpopulated pages are poisoned,
+    /// and KVM aborts the process when a running VP accesses a poisoned page.
+    pub fn abort_on_demand_population(&self) {
+        #[cfg(any(target_os = "linux", windows))]
+        for populator in &self.on_demand {
+            populator.abort();
         }
     }
 
@@ -1489,7 +1536,7 @@ mod tests {
             .write(true)
             .open(path.path())
             .unwrap();
-        let mgr = GuestMemoryBuilder::new()
+        let mut mgr = GuestMemoryBuilder::new()
             .on_demand_user_mode_only()
             .add_backing(
                 RamBackingRequest::new(vec![MemoryRange::new(0..size)])
@@ -1500,8 +1547,12 @@ mod tests {
             .unwrap();
         let gm = mgr.client().guest_memory().await.unwrap();
 
-        // The access fails instead of observing unpopulated memory.
-        gm.read_at(0, &mut [0; 8]).unwrap_err();
+        // The access waits until population is aborted, and then fails instead
+        // of observing unpopulated memory.
+        let reader = std::thread::spawn(move || gm.read_at(0, &mut [0; 8]));
+        mgr.wait_for_on_demand_failure().await;
+        mgr.abort_on_demand_population();
+        reader.join().unwrap().unwrap_err();
         // The failed population never completes.
         assert!(mgr.on_demand_population_pending());
     }

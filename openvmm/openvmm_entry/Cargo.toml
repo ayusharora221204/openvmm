@@ -105,9 +105,11 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 unicycle.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-hypervisor_resources.workspace = true
 membacking.workspace = true
 net_tap.workspace = true
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+hypervisor_resources.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 disk_vhdmp.workspace = true

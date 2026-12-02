@@ -66,7 +66,7 @@
 
 mod mapping_manager;
 mod memory_manager;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod on_demand;
 mod partition_mapper;
 mod region_manager;

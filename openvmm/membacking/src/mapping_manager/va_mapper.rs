@@ -47,6 +47,12 @@
 #[cfg_attr(not(windows), path = "va_mapper/soft_lp_stub.rs")]
 mod soft_lp;
 
+// Deferring mappings until populated is how on-demand population works on
+// Windows; other targets get an uninhabited stub.
+#[cfg_attr(not(windows), path = "va_mapper/deferred_map_stub.rs")]
+mod deferred_map;
+
+use self::deferred_map::DeferredMap;
 use self::soft_lp::SoftLp;
 use super::manager::DmaRegionProvider;
 use super::manager::FileMappingMode;
@@ -156,6 +162,9 @@ struct MappingProps {
     /// apply (non-primary/device mappers, read-only or non-THP ranges, and every
     /// non-Windows host). See the [`soft_lp`] module.
     soft_lp: Option<SoftLp>,
+    /// Deferred-mapping state for a backing that is being populated on demand
+    /// (Windows), or `None`. See the [`deferred_map`] module.
+    deferred: Option<DeferredMap>,
 }
 
 /// Per-mapping fault counters, exposed via `Inspect`.
@@ -573,6 +582,23 @@ impl MapperTask {
                 ));
             }
         }
+
+        // A backing that is being populated on demand is only mapped as it is
+        // populated, on first access.
+        let deferred = match &params.backing {
+            MappingBacking::File {
+                mappable,
+                file_offset,
+            } => DeferredMap::new(
+                params.range,
+                mappable,
+                *file_offset,
+                params.writable,
+                params.policy.numa_node,
+            ),
+            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
+        };
+
         // Soft large pages apply only to writable THP-eligible RAM on the primary
         // mapper (Windows); `SoftLp::new` returns `None` otherwise. See the
         // `soft_lp` module. They also depend on the partition delivering write
@@ -582,7 +608,10 @@ impl MapperTask {
         // copy-on-write view must stay `PAGE_WRITECOPY` so that writes stay
         // private.
         let copy_on_write = matches!(params.backing, MappingBacking::CopyOnWriteFile { .. });
-        let soft_lp = if self.inner.supports_memory_fault_resolution && !copy_on_write {
+        let soft_lp = if self.inner.supports_memory_fault_resolution
+            && !copy_on_write
+            && deferred.is_none()
+        {
             SoftLp::new(
                 params.range,
                 &params.policy,
@@ -599,6 +628,7 @@ impl MapperTask {
         let deferred_protect = soft_lp.as_ref().is_some_and(SoftLp::deferred_protect);
 
         let private = match &params.backing {
+            MappingBacking::File { .. } if deferred.is_some() => false,
             MappingBacking::File {
                 mappable,
                 file_offset,
@@ -637,6 +667,7 @@ impl MapperTask {
                 writable: params.writable,
                 stats: FaultStats::default(),
                 soft_lp,
+                deferred,
             },
         );
         Ok(())
@@ -1218,6 +1249,24 @@ unsafe impl GuestMemoryAccess for VaMapper {
     ) -> PageFaultAction {
         assert!(!bitmap_failure, "bitmaps are not used");
 
+        // A backing that is being populated on demand (Windows) is mapped only
+        // as each window is populated, on first access.
+        {
+            let mappings = self.inner.mappings.read();
+            if let Some(&(start, end, ref props)) = mappings.get_entry(&address) {
+                if let Some(deferred) = &props.deferred {
+                    let range = MemoryRange::bounding(address..address + len as u64);
+                    return match deferred.map_range(&self.inner.mapping, range, start, end) {
+                        Ok(()) => PageFaultAction::Retry,
+                        Err(err) => PageFaultAction::Fail(PageFaultError::new(
+                            GuestMemoryErrorKind::Other,
+                            err,
+                        )),
+                    };
+                }
+            }
+        }
+
         // Soft large pages (Windows): THP-eligible ranges on the primary mapper
         // are committed/mapped read-only, so the first *write* traps here (reads
         // are served by the zero page and don't fault). This is the loader's
@@ -1353,6 +1402,17 @@ impl ResolveMemoryFault for VaMapper {
             ));
         }
         props.stats.guest_faults.increment();
+
+        // A backing that is being populated on demand (Windows) must be
+        // populated and mapped before the partition maps it.
+        if let Some(deferred) = &props.deferred {
+            deferred
+                .map_range(&self.inner.mapping, fault, start, end)
+                .map_err(|err| {
+                    GuestMemoryBackingError::new(GuestMemoryErrorKind::Other, fault.start(), err)
+                })?;
+            return Ok(fault);
+        }
 
         // Soft large pages (Windows) raise the covering 2 MB window on the first
         // write and may resolve to the whole window; every other mapping (and
@@ -1496,6 +1556,7 @@ mod tests {
                 writable,
                 stats: FaultStats::default(),
                 soft_lp: None,
+                deferred: None,
             },
         );
     }
